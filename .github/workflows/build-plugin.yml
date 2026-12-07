@@ -1,0 +1,107 @@
+# One compiled desktop Store plugin, built for all six Store platforms.
+# A plugin repo's own release.yml calls this (`uses: UEFN-Ducky/plugin-build/.github/workflows/build-plugin.yml@main`),
+# so it runs in that plugin repo: the plugin checks out with the plugin repo's own github.token
+# (private plugins too, no stored token) and the build engine comes from the public UEFN-Ducky repo.
+# Nuitka can't cross-compile, so every target builds natively on its own runner.
+# No secrets: macOS .so files are ad-hoc signed by the engine. A failed target fails the run; nothing retries.
+name: build plugin
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "the plugin commit or branch to build"
+        type: string
+        default: main
+      ducky_ref:
+        description: "the UEFN-Ducky commit or branch holding the build engine"
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: plugin ${{ matrix.target }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-latest
+            arch: x64
+            abi: win_amd64
+          - target: windows-arm64
+            runner: windows-11-arm
+            arch: arm64
+            abi: win_arm64
+          - target: linux-x86_64
+            runner: ubuntu-latest
+            container: python:3.13-bookworm
+            abi: x86_64
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            container: python:3.13-bookworm
+            abi: aarch64
+          - target: macos-arm64
+            runner: macos-26
+            arch: arm64
+            abi: darwin-arm64
+          - target: macos-x64
+            runner: macos-15-intel
+            arch: x64
+            abi: darwin-x86_64
+    runs-on: ${{ matrix.runner }}
+    # Linux builds in the same bookworm image as before, so the zips need the same glibc.
+    container: ${{ matrix.container }}
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+      TARGET: ${{ matrix.target }}
+      ABI: ${{ matrix.abi }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+          path: plugin
+      - uses: actions/checkout@v5
+        with:
+          repository: UEFN-Ducky/UEFN-Ducky
+          ref: ${{ inputs.ducky_ref }}
+          path: ducky
+          sparse-checkout: ducky_app
+      - uses: actions/setup-python@v5
+        if: ${{ !matrix.container }}
+        with:
+          python-version: "3.13"
+          architecture: ${{ matrix.arch }}
+      - name: Compile (release)
+        shell: bash
+        run: |
+          # The engine's CPU check needs iced-x86 at the version Ducky pins (-r applies its markers).
+          grep -i '^iced-x86' ducky/requirements.txt > "$RUNNER_TEMP/iced.txt"
+          python -m pip install -q --disable-pip-version-check -r "$RUNNER_TEMP/iced.txt"
+          python - <<'EOF'
+          import json, os, pathlib, subprocess, sys, zipfile
+          target, abi = os.environ["TARGET"], os.environ["ABI"]
+          plugin = pathlib.Path("plugin").resolve()
+          app = pathlib.Path("ducky/ducky_app").resolve()
+          manifest = json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))
+          out = pathlib.Path("out").resolve()
+          out.mkdir()
+          dest = out / f"{manifest['id']}-{manifest.get('version') or 1}-{target}-compiled.ducky-plugin.zip"
+          env = {**os.environ, "PYTHONPATH": str(app), "DUCKY_REPO": str(app.parent)}
+          subprocess.run([sys.executable, "-m", "backend.uefn_plugins.compile", str(plugin), str(dest), "--release"],
+                         cwd=app, env=env, check=True)
+          with zipfile.ZipFile(dest) as zf:
+              built = json.loads(zf.read("plugin.json"))["python_abi"]
+          assert abi in built, f"{target}: built for {built}"
+          print(dest.name, built)
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.target }}
+          path: out/*.ducky-plugin.zip
+          if-no-files-found: error
+          retention-days: 3
