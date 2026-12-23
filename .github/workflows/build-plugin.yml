@@ -45,7 +45,7 @@ jobs:
             container: python:3.13-bookworm
             abi: aarch64
           - target: macos-arm64
-            runner: macos-26
+            runner: macos-15  # the engine pins macOS 13; macos-26 machines ran out for hours
             arch: arm64
             abi: darwin-arm64
           - target: macos-x64
